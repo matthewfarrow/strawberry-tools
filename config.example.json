@@ -1,0 +1,16 @@
+{
+    "coingecko_api_key": "",
+    "tokens": [
+        "akash-network",
+        "bitcoin",
+        "ethereum",
+        "destra-network",
+        "pump",
+        "ondo-finance",
+        "pudgy-penguins",
+        "superverse",
+        "beam-2"
+    ],
+    "days": 365,
+    "vs_currency": "usd"
+}
