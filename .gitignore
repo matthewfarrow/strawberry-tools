@@ -1,6 +1,9 @@
 # API Keys and sensitive configuration
 config.json
 
+# Cache directory
+cache/
+
 # Python
 __pycache__/
 *.py[cod]
@@ -51,4 +54,5 @@ Thumbs.db
 
 # Output files
 correlation_results.json
+correlation_results.csv
 *.log
