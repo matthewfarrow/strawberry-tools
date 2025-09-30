@@ -191,15 +191,15 @@ class CryptoCorrelationAnalyzer:
         combined_df = pd.concat(all_data, ignore_index=False)
         return combined_df
     
-    def calculate_correlations(self, price_data: pd.DataFrame) -> pd.DataFrame:
+    def calculate_correlations(self, price_data: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
         """
-        Calculate correlation matrix between all tokens
+        Calculate correlation matrix and returns analysis between all tokens
         
         Args:
             price_data: DataFrame with price data for all tokens
             
         Returns:
-            Correlation matrix as DataFrame
+            Tuple of (correlation_matrix, returns_summary, data_periods)
         """
         # Pivot data to have tokens as columns
         pivot_df = price_data.pivot_table(
@@ -214,17 +214,65 @@ class CryptoCorrelationAnalyzer:
         # Calculate correlation matrix
         correlation_matrix = returns.corr()
         
-        return correlation_matrix
+        # Calculate total returns for the period
+        total_returns = (pivot_df.iloc[-1] / pivot_df.iloc[0] - 1)
+        
+        # Calculate proper annualized returns
+        # For periods less than a year, we annualize using compound growth formula: (1 + total_return)^(365/days) - 1
+        days_in_analysis = len(pivot_df)
+        annualized_returns = {}
+        
+        for token in total_returns.index:
+            total_ret = total_returns[token]
+            if days_in_analysis >= 365:
+                # For periods >= 1 year, use simple annualization
+                annualized_ret = total_ret * (365 / days_in_analysis)
+            else:
+                # For periods < 1 year, use compound annualization
+                if total_ret > -1:  # Avoid negative base for fractional exponent
+                    annualized_ret = ((1 + total_ret) ** (365 / days_in_analysis)) - 1
+                else:
+                    # For extreme losses (>100%), cap the annualized loss
+                    annualized_ret = -0.99  # -99% max
+            annualized_returns[token] = annualized_ret
+        
+        annualized_returns_series = pd.Series(annualized_returns)
+        
+        # Calculate returns summary statistics
+        returns_summary = pd.DataFrame({
+            'avg_daily_return': returns.mean(),
+            'annualized_return': annualized_returns_series,
+            'volatility': returns.std(),
+            'annualized_volatility': returns.std() * np.sqrt(365),
+            'total_return': total_returns,
+            'data_points': returns.count()
+        }).round(4)
+        
+        # Track data periods for each token
+        data_periods = {}
+        for token in pivot_df.columns:
+            token_data = pivot_df[token].dropna()
+            if len(token_data) > 0:
+                data_periods[token] = {
+                    'start_date': token_data.index[0].strftime('%Y-%m-%d'),
+                    'end_date': token_data.index[-1].strftime('%Y-%m-%d'),
+                    'days': len(token_data),
+                    'has_full_period': len(token_data) >= (self.config.get('days', 365) * 0.9)  # 90% of requested period
+                }
+        
+        return correlation_matrix, returns_summary, data_periods
     
-    def format_correlation_table(self, correlation_matrix: pd.DataFrame) -> str:
+    def format_correlation_table(self, correlation_matrix: pd.DataFrame, returns_summary: pd.DataFrame, data_periods: dict) -> str:
         """
-        Format correlation matrix as a readable table
+        Format correlation matrix with opportunity cost ratios
         
         Args:
             correlation_matrix: Correlation matrix DataFrame
+            returns_summary: Returns statistics DataFrame
+            data_periods: Dictionary with data period info for each token
             
         Returns:
-            Formatted table string
+            Formatted table string with correlation and opportunity cost
         """
         # Round to 3 decimal places for readability
         rounded_matrix = correlation_matrix.round(3)
@@ -233,15 +281,65 @@ class CryptoCorrelationAnalyzer:
         table_data = []
         tokens = list(correlation_matrix.columns)
         
-        # Add header row
-        headers = ['Token'] + tokens
+        # Add header row - just token names as columns
+        headers = ['Token', 'Ann. Return'] + tokens
         
         # Add data rows
-        for token in tokens:
-            row = [token] + [rounded_matrix.loc[token, col] for col in tokens]
+        for row_token in tokens:
+            # Get returns data for row token
+            row_return = returns_summary.loc[row_token, 'annualized_return']
+            ann_return_display = f"{row_return:.1%}"
+            
+            # Mark limited data tokens with asterisk
+            token_display = row_token
+            if not data_periods[row_token]['has_full_period']:
+                token_display = f"{row_token}*"
+                ann_return_display = f"{ann_return_display}*"
+            
+            # Build row starting with token name and return
+            row = [token_display, ann_return_display]
+            
+            # Add correlation and opportunity cost for each column token
+            for col_token in tokens:
+                if row_token == col_token:
+                    # Self-comparison: show 1.0 correlation and 1.0x opportunity cost
+                    row.append("1.0 | 1.0x")
+                else:
+                    # Calculate correlation
+                    corr_val = rounded_matrix.loc[row_token, col_token]
+                    
+                    # Calculate opportunity cost ratio (row_token_return / col_token_return)
+                    col_return = returns_summary.loc[col_token, 'annualized_return']
+                    
+                    # Handle division by zero or negative returns carefully
+                    if col_return == 0:
+                        opp_cost = "∞" if row_return > 0 else "0.0x"
+                    elif col_return < 0 and row_return >= 0:
+                        opp_cost = f"∞"  # Positive return vs negative return
+                    elif col_return > 0 and row_return < 0:
+                        opp_cost = f"0.0x"  # Negative return vs positive return
+                    else:
+                        ratio = (1 + row_return) / (1 + col_return)
+                        opp_cost = f"{ratio:.1f}x"
+                    
+                    # Combine correlation and opportunity cost
+                    cell_value = f"{corr_val:.3f} | {opp_cost}"
+                    
+                    # Mark if either token has limited data
+                    if not data_periods[row_token]['has_full_period'] or not data_periods[col_token]['has_full_period']:
+                        cell_value = f"{cell_value}*"
+                    
+                    row.append(cell_value)
+            
             table_data.append(row)
         
-        return tabulate(table_data, headers=headers, tablefmt='grid')
+        # Add explanatory note
+        table_output = tabulate(table_data, headers=headers, tablefmt='grid')
+        table_output += "\n\nCell Format: [Correlation] | [Opportunity Cost Ratio]"
+        table_output += "\nOpportunity Cost: How much you gain/lose by holding row token vs column token"
+        table_output += "\nExample: BTC vs AKT cell shows BTC correlation to AKT | BTC_performance/AKT_performance"
+        
+        return table_output
     
     def save_correlation_json(self, correlation_matrix: pd.DataFrame, output_file: str = "correlation_results.json"):
         """
@@ -334,6 +432,81 @@ class CryptoCorrelationAnalyzer:
             except Exception:
                 print(f"  {cache_file.name}: (corrupted)")
     
+    def analyze_diversification_opportunities(self, correlation_matrix: pd.DataFrame, returns_summary: pd.DataFrame) -> str:
+        """
+        Analyze and present key diversification insights
+        
+        Args:
+            correlation_matrix: Correlation matrix DataFrame
+            returns_summary: Returns statistics DataFrame
+            
+        Returns:
+            Formatted analysis string
+        """
+        analysis = []
+        analysis.append("\nKEY DIVERSIFICATION INSIGHTS")
+        analysis.append("=" * 50)
+        
+        # Find best performers
+        best_performers = returns_summary['annualized_return'].sort_values(ascending=False).head(3)
+        analysis.append("\n🚀 TOP PERFORMERS:")
+        for token, return_val in best_performers.items():
+            analysis.append(f"   {token}: {return_val:.1%}")
+        
+        # Find lowest correlations (best diversification pairs)
+        correlations_flat = []
+        tokens = correlation_matrix.columns.tolist()
+        
+        for i, token1 in enumerate(tokens):
+            for j, token2 in enumerate(tokens):
+                if i < j:  # Avoid duplicates and self-correlations
+                    corr_val = correlation_matrix.loc[token1, token2]
+                    correlations_flat.append((abs(corr_val), corr_val, token1, token2))
+        
+        # Sort by absolute correlation (lowest first = best diversification)
+        correlations_flat.sort(key=lambda x: x[0])
+        
+        analysis.append("\n📊 BEST DIVERSIFICATION PAIRS (lowest correlation):")
+        for i, (abs_corr, corr, token1, token2) in enumerate(correlations_flat[:3]):
+            analysis.append(f"   {token1} ↔ {token2}: {corr:.3f}")
+        
+        # Find negative correlations (hedging opportunities)
+        negative_corrs = [(corr, token1, token2) for abs_corr, corr, token1, token2 in correlations_flat if corr < 0]
+        if negative_corrs:
+            analysis.append("\n🔄 HEDGING OPPORTUNITIES (negative correlation):")
+            for corr, token1, token2 in sorted(negative_corrs)[:3]:
+                analysis.append(f"   {token1} ↔ {token2}: {corr:.3f}")
+        else:
+            analysis.append("\n🔄 HEDGING OPPORTUNITIES: None found (all correlations positive)")
+        
+        return "\n".join(analysis)
+    
+    def format_limited_data_footnotes(self, data_periods: dict) -> str:
+        """
+        Format footnotes for tokens with limited data
+        
+        Args:
+            data_periods: Dictionary with data period info for each token
+            
+        Returns:
+            Formatted footnotes string, empty if no limited data tokens
+        """
+        limited_tokens = []
+        for token, period_info in data_periods.items():
+            if not period_info['has_full_period']:
+                days_available = period_info['days']
+                limited_tokens.append(f"{token} ({days_available} days)")
+        
+        if limited_tokens:
+            footnotes = ["\nDATA LIMITATIONS:"]
+            footnotes.append("* Tokens marked with asterisk have limited historical data:")
+            for token_info in limited_tokens:
+                footnotes.append(f"  - {token_info}")
+            footnotes.append("  Returns and correlations for these tokens may be less reliable.")
+            return "\n".join(footnotes)
+        
+        return ""
+    
     def run_analysis(self):
         """
         Main function to run the complete correlation analysis
@@ -350,15 +523,25 @@ class CryptoCorrelationAnalyzer:
             print(f"Data range: {price_data.index.min()} to {price_data.index.max()}")
             print()
             
-            # Calculate correlations
-            print("Calculating correlations...")
-            correlation_matrix = self.calculate_correlations(price_data)
+            # Calculate correlations and returns
+            print("Calculating correlations and returns analysis...")
+            correlation_matrix, returns_summary, data_periods = self.calculate_correlations(price_data)
             
-            # Display results in table format
-            print("CORRELATION ANALYSIS RESULTS")
-            print("=" * 50)
-            table_output = self.format_correlation_table(correlation_matrix)
+            # Display results in enhanced table format
+            print("CORRELATION & RETURNS ANALYSIS")
+            print("=" * 80)
+            table_output = self.format_correlation_table(correlation_matrix, returns_summary, data_periods)
             print(table_output)
+            
+            # Show diversification opportunities
+            diversification_analysis = self.analyze_diversification_opportunities(correlation_matrix, returns_summary)
+            print(diversification_analysis)
+            
+            # Show limited data footnotes if any
+            footnotes = self.format_limited_data_footnotes(data_periods)
+            if footnotes:
+                print(footnotes)
+            
             print()
             
             # Save to JSON and CSV
